@@ -1,0 +1,148 @@
+name: Auto Invite to NSDevGroup
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  auto-invite:
+    if: |
+      !github.event.issue.user.type || github.event.issue.user.type == 'User'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. 校验邀请码并脱敏 Issue 正文
+        id: check
+        uses: actions/github-script@v7
+        env:
+          EXPECTED_CODE: ${{ secrets.INVITE_CODE }}
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const hasLabel = (issue.labels || []).some(l => l.name === 'join-request');
+            const hasTitle = (issue.title || '').includes('[Join]');
+            if (!hasLabel && !hasTitle) {
+              core.setOutput('matched', 'false');
+              return;
+            }
+            core.setOutput('matched', 'true');
+
+            const expected = (process.env.EXPECTED_CODE || '').trim();
+            const body = issue.body || '';
+
+            const lines = body.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            const isValid = expected.length > 0 && lines.some(line => {
+              if (line === expected) return true;
+              const m = line.match(/^INVITE_CODE\s*[:=]\s*(\S+)$/i);
+              return m && m[1] === expected;
+            });
+
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body: '_[申请内容已由系统自动脱敏]_'
+            });
+
+            if (!isValid) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: `❌ 邀请码无效或未匹配，申请已自动关闭。请核对分享码后重新提交。`
+              });
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                state: 'closed',
+                state_reason: 'not_planned'
+              });
+              core.setOutput('valid', 'false');
+              return;
+            }
+
+            core.setOutput('valid', 'true');
+
+      - name: 2. 调用 GitHub API 发送组织邀请
+        id: invite
+        if: steps.check.outputs.valid == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.ORG_INVITE_TOKEN }}
+          script: |
+            const org = 'NSDevGroup';
+            const user = context.payload.issue.user;
+
+            try {
+              await github.rest.orgs.checkMembershipForUser({
+                org,
+                username: user.login
+              });
+              core.setOutput('status', 'already_member');
+              return;
+            } catch (err) {
+              if (err.status !== 404) {
+                core.setOutput('status', 'error');
+                core.setOutput('message', err.message);
+                return;
+              }
+            }
+
+            try {
+              await github.rest.orgs.createInvitation({
+                org,
+                invitee_id: user.id,
+                role: 'direct_member'
+              });
+              core.setOutput('status', 'invited');
+            } catch (err) {
+              if (err.status === 422 && /already|pending|invit/i.test(err.message)) {
+                core.setOutput('status', 'already_invited');
+              } else {
+                core.setOutput('status', 'error');
+                core.setOutput('message', err.message);
+              }
+            }
+
+      - name: 3. 回复结果并关闭 Issue
+        if: steps.check.outputs.valid == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const status = '${{ steps.invite.outputs.status }}';
+            const errMsg = `${{ steps.invite.outputs.message }}`;
+            let comment = '';
+
+            if (status === 'invited') {
+              comment = [
+                `✅ 验证通过！已向 @${issue.user.login} 发送 **NSDevGroup** 组织邀请。`,
+                ``,
+                `- **网页接受**：前往 https://github.com/orgs/NSDevGroup/invitations 点击 Accept`,
+                `- **CLI / Agent 接受**：\`gh api -X PATCH /user/memberships/orgs/NSDevGroup -f state=active\``
+              ].join('\n');
+            } else if (status === 'already_member') {
+              comment = `ℹ️ @${issue.user.login} 已经是 **NSDevGroup** 组织的成员，无需重复邀请。`;
+            } else if (status === 'already_invited') {
+              comment = `ℹ️ @${issue.user.login} 已有待处理的邀请，请直接前往 https://github.com/orgs/NSDevGroup/invitations 接受。`;
+            } else {
+              comment = `⚠️ 邀请发送失败：\`${errMsg}\`，请联系组织管理员检查 Token 权限。`;
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body: comment
+            });
+
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              state: 'closed',
+              state_reason: status === 'error' ? 'not_planned' : 'completed'
+            });
