@@ -1,0 +1,17 @@
+name: 申请加入 NSDevGroup 组织
+description: 输入组织分享码，自动发送 GitHub 组织邀请
+title: "[Join] 申请加入 NSDevGroup"
+labels: ["join-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请在下方填写管理员提供的分享码。提交后系统将在几秒内自动验证并发送组织邀请。
+  - type: input
+    id: invite_code
+    attributes:
+      label: 邀请码 / 分享码
+      description: 请输入管理员提供的分享码
+      placeholder: "例如：NSDEV-2026-XXXX"
+    validations:
+      required: true
